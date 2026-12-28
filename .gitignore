@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Personal financial data & sensitive runtime configs (NEVER commit!)
+*.pdf
+*.xlsx
+*.xls
+*.csv
+*流水*
+*账单*
+*总账*
+*_finance_dashboard*.html
+run_config.json
+pwds.json
+passwords.json
+extract_manifest.json
+analysis_summary.json
+explore_report.txt
+audit_report.txt
+scratch/
+tmp/
