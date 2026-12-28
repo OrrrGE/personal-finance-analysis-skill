@@ -37,10 +37,11 @@ def verify_all(summary_path, ledger_path, excel_path, html_path):
     print(f"CHECK 1 - Master Ledger Reconcile: PASS (sum={ledger_sum:+.2f}, diff={rec['discrepancy']:+.2f})")
 
     # 2. Core accounting identities
+    ext_tr = float(rec.get("external_transfer_net", 0.0))
     assert abs((rec["gross_expense"] - rec["aa_offset"]) - rec["net_expense"]) < 0.02
     assert abs((rec["total_income"] - rec["net_expense"]) - rec["operating_surplus"]) < 0.02
     assert abs((rec["operating_surplus"] + rec["offline_cash_net"]) - rec["total_wealth_accumulation"]) < 0.02
-    assert abs((rec["total_wealth_accumulation"] - rec["net_investment_outflow"]) - rec["liquid_cash_delta"]) < 0.02
+    assert abs((rec["total_wealth_accumulation"] + ext_tr - rec["net_investment_outflow"]) - rec["liquid_cash_delta"]) < 0.02
     print(f"CHECK 2 - Accounting Identities:   PASS (inc={rec['total_income']:.2f}, net={rec['net_expense']:.2f}, surp={rec['operating_surplus']:+.2f}, inv={rec['net_investment_outflow']:.2f})")
 
     # 3. Monthly consistency

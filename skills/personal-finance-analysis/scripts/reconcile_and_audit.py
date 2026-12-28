@@ -573,8 +573,12 @@ def run_explore(raw_dir, out_dir, start_date, end_date):
         lines.append(f"  Split payment candidates ({len(splits)}):")
         for _, r in splits.iterrows():
             lines.append(f"    {r['dt']} | {r['amount']} | {r['pay_method']} | {r['counterparty']} | {r['desc']}")
-        closed_nb = ali[(ali["status"] == "交易关闭") & (ali["direction"] == "支出") & (~ali["pay_method"].astype(str).str.contains(tail_pat, na=False))] if tail_pat else pd.DataFrame()
-        lines.append(f"  Non-bank closed orders ({len(closed_nb)}, sum={closed_nb['amount'].sum():.2f}):")
+        closed_nb = (
+            ali[(ali["status"] == "交易关闭") & (ali["direction"] == "支出") & (~ali["pay_method"].astype(str).isin(["", "nan", "None"])) & (~ali["pay_method"].astype(str).str.contains(tail_pat, na=False))]
+            if tail_pat else
+            ali[(ali["status"] == "交易关闭") & (ali["direction"] == "支出") & (~ali["pay_method"].astype(str).isin(["", "nan", "None"]))]
+        )
+        lines.append(f"  Non-provided-bank paid closed orders ({len(closed_nb)}, sum={closed_nb['amount'].sum():.2f}):")
         for _, r in closed_nb.head(15).iterrows():
             lines.append(f"    {r['dt']} | {r['amount']} | {r['pay_method']} | {r['counterparty']} | {r['desc']}")
         nan_pm = ali[(ali["direction"] == "支出") & (ali["status"] != "交易关闭") & (ali["amount"] > 0) & (ali["pay_method"].astype(str).isin(["", "nan", "None"]))]
@@ -723,9 +727,15 @@ def compute_auto_health_score(reconc, three_tiers, inv_platforms, life_stage):
     grow_pct = three_tiers[1]["pct"] if len(three_tiers) >= 2 else 5.0
     s_exp = int(min(95, max(40, 100 - max(0, flex_pct - 25) * 1.15 + min(10, grow_pct))))
     # 3. Savings & liquid buffer
-    bank_close = sum(a["close"] for a in reconc["accounts"] if a.get("close") is not None)
-    months_buf = bank_close / max(1.0, net / 12.0)
-    s_sav = int(min(96, max(35, 42 + max(0, sr) * 1.4 + min(30, months_buf * 8))))
+    has_banks = any(a.get("close") is not None for a in reconc["accounts"])
+    if has_banks:
+        bank_close = sum(a["close"] for a in reconc["accounts"] if a.get("close") is not None)
+        months_buf = bank_close / max(1.0, net / 12.0)
+        s_sav = int(min(96, max(35, 42 + max(0, sr) * 1.4 + min(30, months_buf * 8))))
+        sav_comment = f"纯收支储蓄率 {sr:.1f}%，银行期末现金约覆盖 {months_buf:.1f} 个月支出"
+    else:
+        s_sav = int(min(90, max(45, 55 + max(-15, sr) * 0.9)))
+        sav_comment = f"平台内表观储蓄率 {sr:.1f}%（未导入银行卡流水，银行余额与银行端收入未计入）"
     # 4. Investment discipline
     n_plat = len(inv_platforms)
     net_inv = reconc["net_investment_outflow"]
@@ -734,10 +744,10 @@ def compute_auto_health_score(reconc, three_tiers, inv_platforms, life_stage):
     return {
         "total": total,
         "dimensions": [
-            {"name": "创收与独立度" if life_stage == "student" else "收入稳定性", "score": s_inc, "comment": f"总收入 ¥{inc:,.0f}，第二分组收入 ¥{sec_inc:,.0f}"},
+            {"name": "创收与独立度" if life_stage == "student" else "收入稳定性", "score": s_inc, "comment": f"已入账总收入 ¥{inc:,.0f}，第二分组 ¥{sec_inc:,.0f}" + ("" if has_banks else "（不含银行直连收入）")},
             {"name": "消费结构合理性", "score": s_exp, "comment": f"弹性消费占比 {flex_pct:.1f}%，成长与健康投资占 {grow_pct:.1f}%"},
-            {"name": "储蓄率与现金缓冲", "score": s_sav, "comment": f"纯收支储蓄率 {sr:.1f}%，银行期末现金约覆盖 {months_buf:.1f} 个月支出"},
-            {"name": "投资与账户纪律", "score": s_inv, "comment": f"共涉及 {n_plat} 个投资渠道，净投入 ¥{net_inv:,.0f}" if n_plat else "暂未检测到显著理财流转，建议建立应急货币基金"},
+            {"name": "储蓄率与现金缓冲", "score": s_sav, "comment": sav_comment},
+            {"name": "投资与账户纪律", "score": s_inv, "comment": f"共涉及 {n_plat} 个投资渠道，净投入 ¥{net_inv:,.0f}" if n_plat else "暂未检测到显著理财流转（若通过银行App理财需补录银行流水）"},
         ],
     }
 
@@ -942,7 +952,26 @@ def run_build(raw_dir, config_path, out_dir, allow_unreconciled=False):
     tail_regex = "|".join(re.escape(t) for t in tail_list) if tail_list else "$^"
     split_payments = cfg.get("accounts", {}).get("split_payments", [])
 
-    # Compute exact WeChat & Alipay wallet deltas
+    # Detect bank cards referenced in WeChat/Alipay whose bank statements were NOT provided (dedup by 4-digit tail)
+    unprovided_by_tail = {}
+    card_pat = re.compile(r"([\u4e00-\u9fa5A-Za-z0-9]+?(?:银行|信用社)[^\s&]*?\((\d{4})\))")
+    for df_plat in (wx, ali):
+        if df_plat is None or len(df_plat) == 0:
+            continue
+        for val in df_plat["pay_method"].dropna().astype(str).unique():
+            for full_c, tail4 in card_pat.findall(val):
+                if tail4 not in tail_list:
+                    if tail4 not in unprovided_by_tail or len(full_c) > len(unprovided_by_tail[tail4]):
+                        unprovided_by_tail[tail4] = full_c
+    unprovided_cards = sorted(unprovided_by_tail.values())
+    if len(banks) == 0:
+        data_scope = "wallet_only"
+    elif unprovided_cards:
+        data_scope = "partial_bank"
+    else:
+        data_scope = "full_multi_account"
+
+    # Compute exact WeChat & Alipay wallet/channel deltas
     def find_split_wallet_amt(r):
         for sp in split_payments:
             if sp.get("source") != "alipay":
@@ -959,22 +988,28 @@ def run_build(raw_dir, config_path, out_dir, allow_unreconciled=False):
     wx_delta = 0.0
     if wx is not None and len(wx):
         def wx_wflow(r):
-            pm, dirc, tp, amt = str(r["pay_method"]), str(r["direction"]), str(r["raw_type"]), float(r["amount"])
-            uses_bank = any(t in pm for t in tail_list)
+            pm, dirc, tp, cp, amt = str(r["pay_method"]), str(r["direction"]), str(r["raw_type"]), str(r["counterparty"]), float(r["amount"])
+            uses_provided_bank = any(t in pm for t in tail_list)
+            touches_provided_bank = any(t in f"{pm} {cp} {tp}" for t in tail_list)
             if dirc == "收入":
-                return 0.0 if uses_bank else +amt
+                return 0.0 if uses_provided_bank else +amt
             if dirc == "支出":
-                return 0.0 if uses_bank else -amt
+                return 0.0 if uses_provided_bank else -amt
             if dirc == "/":
+                # Only count neutral transfers into/out of wallet when the counterpart bank statement IS imported
+                if not touches_provided_bank:
+                    return 0.0
                 if "提现" in tp or ("零钱通转出" in tp and "银行" in tp):
                     return -amt
-                if "零钱充值" in tp or ("转入零钱通" in tp and uses_bank):
+                if "零钱充值" in tp or "转入零钱通" in tp:
                     return +amt
             return 0.0
         wx_delta = round(float(wx.apply(wx_wflow, axis=1).sum()), 2)
+        wx_label = "微信零钱 / 零钱通" if data_scope == "full_multi_account" else "微信渠道（含经微信绑卡扣款）"
+        wx_role = "日常高频电子钱包" if data_scope == "full_multi_account" else "微信零钱及经微信未导入银行卡支付净流量"
         account_summaries.append({
-            "account_id": "WECHAT", "label": "微信零钱 / 零钱通",
-            "open": None, "close": None, "delta": wx_delta, "role": "日常高频电子钱包",
+            "account_id": "WECHAT", "label": wx_label,
+            "open": None, "close": None, "delta": wx_delta, "role": wx_role,
         })
 
     ali_delta = 0.0
@@ -987,14 +1022,16 @@ def run_build(raw_dir, config_path, out_dir, allow_unreconciled=False):
             )
             if st == "交易关闭":
                 return 0.0
-            uses_bank = any(t in pm for t in tail_list)
+            uses_provided_bank = any(t in pm for t in tail_list)
             if dirc == "支出":
                 if "支付宝小荷包-转入" in desc and owner_name and owner_name in cp:
                     return 0.0
-                sp_w = find_split_wallet_amt(r)
-                if sp_w is not None:
-                    return -sp_w
-                if uses_bank or "哈啰骑行卡" in pm or amt == 0.0:
+                if uses_provided_bank:
+                    sp_w = find_split_wallet_amt(r)
+                    if sp_w is not None:
+                        return -sp_w
+                    return 0.0
+                if "哈啰骑行卡" in pm or amt == 0.0:
                     return 0.0
                 return -amt
             if dirc == "收入":
@@ -1003,15 +1040,15 @@ def run_build(raw_dir, config_path, out_dir, allow_unreconciled=False):
                 return +amt
             if dirc == "不计收支":
                 if st == "退款成功":
-                    return 0.0 if uses_bank else +amt
+                    return 0.0 if uses_provided_bank else +amt
                 if "收益发放" in desc:
                     return +amt
-                if "余额宝-单次转入" in desc and uses_bank:
+                if "余额宝-单次转入" in desc and uses_provided_bank:
                     return +amt
                 if "蚂蚁财富" in cp:
                     if "卖出至余额宝" in desc or "转出至余额宝" in desc:
                         return +amt
-                    if "买入" in desc and not uses_bank:
+                    if "买入" in desc and not uses_provided_bank:
                         return -amt
             return 0.0
 
@@ -1021,7 +1058,7 @@ def run_build(raw_dir, config_path, out_dir, allow_unreconciled=False):
             & (~ali["pay_method"].astype(str).isin(["", "nan", "None"]))
             & (~ali["pay_method"].astype(str).str.contains(tail_regex, na=False))
         ].copy()
-        # Only deduct non-bank closed orders that actually have a paired refund in Alipay
+        # Only deduct non-provided-bank closed orders that actually have a paired refund in Alipay
         ali_refund_amts = ali[(ali["direction"] == "不计收支") & (ali["status"] == "退款成功") & (~ali["pay_method"].astype(str).str.contains(tail_regex, na=False))]["amount"].tolist()
         valid_closed_idx = []
         rem_refs = list(ali_refund_amts)
@@ -1032,9 +1069,11 @@ def run_build(raw_dir, config_path, out_dir, allow_unreconciled=False):
                 valid_closed_idx.append(ci)
         ali_yeb_closed = ali_yeb_closed.loc[valid_closed_idx]
         ali_delta = round(float(ali.apply(ali_wflow, axis=1).sum() - ali_yeb_closed["amount"].sum()), 2)
+        ali_label = "支付宝余额 / 余额宝" if data_scope == "full_multi_account" else "支付宝渠道（含经支付宝绑卡扣款）"
+        ali_role = "消费与货币理财钱包" if data_scope == "full_multi_account" else "余额宝及经支付宝未导入银行卡支付净流量"
         account_summaries.append({
-            "account_id": "ALIPAY", "label": "支付宝余额 / 余额宝",
-            "open": None, "close": None, "delta": ali_delta, "role": "消费与货币理财钱包",
+            "account_id": "ALIPAY", "label": ali_label,
+            "open": None, "close": None, "delta": ali_delta, "role": ali_role,
         })
 
     target_liquid_delta = round(total_bank_delta + wx_delta + ali_delta, 2)
@@ -1335,6 +1374,29 @@ def run_build(raw_dir, config_path, out_dir, allow_unreconciled=False):
     df = pd.DataFrame(rows).sort_values("dt").reset_index(drop=True)
     df["dt_ts"] = pd.to_datetime(df["dt"])
 
+    # In partial-bank mode, detect one-sided own-bank transfers (counterpart bank card was NOT imported)
+    own_mask = (df["flow_type"] == "内部互转与退款") & (df["cat_l2"] == "本人银行卡互转")
+    own_idxs = df[own_mask].index.tolist()
+    if own_idxs:
+        paired_own = set()
+        for ii in own_idxs:
+            if ii in paired_own:
+                continue
+            a1 = float(df.loc[ii, "signed_amt"])
+            t1 = df.loc[ii, "dt_ts"]
+            s1 = df.loc[ii, "source"]
+            for jj in own_idxs:
+                if jj <= ii or jj in paired_own:
+                    continue
+                if df.loc[jj, "source"] != s1 and abs(float(df.loc[jj, "signed_amt"]) + a1) <= 0.02 and abs((df.loc[jj, "dt_ts"] - t1).total_seconds()) <= 72 * 3600:
+                    paired_own.update([ii, jj])
+                    break
+        for ii in own_idxs:
+            if ii not in paired_own:
+                df.loc[ii, "flow_type"] = "跨账户外部划转"
+                df.loc[ii, "cat_l1"] = "本人未导入账户划转"
+                df.loc[ii, "cat_l2"] = "转出至未导入本人卡" if float(df.loc[ii, "signed_amt"]) < 0 else "自未导入本人卡转入"
+
     # HARD RECONCILIATION CHECK
     ledger_sum = round(float(df["signed_amt"].sum()), 2)
     discrepancy = round(ledger_sum - target_liquid_delta, 2)
@@ -1370,6 +1432,7 @@ def run_build(raw_dir, config_path, out_dir, allow_unreconciled=False):
     aa = df[df["flow_type"] == "AA与往来冲减"].copy()
     inv = df[df["flow_type"] == "投资理财流转"].copy()
     cash_dep = df[df["flow_type"] == "线下现金存入"].copy()
+    ext_tr = df[df["flow_type"] == "跨账户外部划转"].copy()
 
     # 1-to-1 Refund Netting (active_tx)
     exp_net = exp.copy()
@@ -1429,6 +1492,7 @@ def run_build(raw_dir, config_path, out_dir, allow_unreconciled=False):
     op_surplus = round(total_inc - net_exp, 2)
     savings_rate = round((op_surplus / total_inc * 100.0) if total_inc > 0 else 0.0, 1)
     offline_cash = round(float(cash_dep["signed_amt"].sum()), 2)
+    ext_tr_net = round(float(ext_tr["signed_amt"].sum()), 2)
     inv_net_out = round(float(-inv["signed_amt"].sum()), 2)
     wealth_acc = round(op_surplus + offline_cash, 2)
 
@@ -1632,6 +1696,10 @@ def run_build(raw_dir, config_path, out_dir, allow_unreconciled=False):
         nxt = round(cur_lvl + offline_cash, 2)
         waterfall.append({"label": "线下存取现", "val": offline_cash, "start": cur_lvl, "end": nxt, "color": "var(--chart-2)", "txt": f"{'+' if offline_cash >= 0 else ''}{round(offline_cash):,}"})
         cur_lvl = nxt
+    if abs(ext_tr_net) > 0.01:
+        nxt = round(cur_lvl + ext_tr_net, 2)
+        waterfall.append({"label": "外部本人卡", "val": ext_tr_net, "start": cur_lvl, "end": nxt, "color": "var(--chart-5)", "txt": f"{'+' if ext_tr_net >= 0 else ''}{round(ext_tr_net):,}"})
+        cur_lvl = nxt
     if abs(inv_net_out) > 0.01:
         nxt = round(cur_lvl - inv_net_out, 2)
         waterfall.append({"label": "理财净投入", "val": -inv_net_out, "start": cur_lvl, "end": nxt, "color": "var(--primary)", "txt": f"{'-' if inv_net_out >= 0 else '+'}{round(abs(inv_net_out)):,}"})
@@ -1654,6 +1722,7 @@ def run_build(raw_dir, config_path, out_dir, allow_unreconciled=False):
         "operating_surplus": op_surplus,
         "savings_rate_pct": savings_rate,
         "offline_cash_net": offline_cash,
+        "external_transfer_net": ext_tr_net,
         "total_wealth_accumulation": wealth_acc,
         "net_investment_outflow": inv_net_out,
         "liquid_cash_delta": target_liquid_delta,
@@ -1669,6 +1738,23 @@ def run_build(raw_dir, config_path, out_dir, allow_unreconciled=False):
     audits = insights_cfg.get("audits") or build_default_audits(active_tx, exp, inv_table, monthly_list)
     simulator = insights_cfg.get("simulator") or build_default_simulator(reconc_obj, categories_list, life_stage)
 
+    # Data scope notice for wallet-only or partial-bank datasets
+    if data_scope == "wallet_only":
+        cards_txt = "、".join(unprovided_cards[:5]) + (" 等" if len(unprovided_cards) > 5 else "")
+        data_scope_notice = (
+            f"口径提示（纯支付平台模式）：本次仅导入微信/支付宝流水，已完整计入通过平台绑定银行卡支付的全部消费"
+            + (f"（涉及未导入流水的银行卡：{cards_txt}）" if cards_txt else "")
+            + "；不含银行端直连收入（如工资/奖助学金）、银行端直连消费/理财及银行卡期初期末余额。若账面出现较大赤字，通常源于主要收入入账在未导入的银行卡中。"
+        )
+    elif data_scope == "partial_bank":
+        cards_txt = "、".join(unprovided_cards[:5]) + (" 等" if len(unprovided_cards) > 5 else "")
+        data_scope_notice = (
+            f"口径提示（部分银行卡模式）：除已导入银行卡外，微信/支付宝账单还涉及未导入流水的银行卡（{cards_txt}）；"
+            "经支付平台由这些卡扣款的消费已完整纳入统计，但这些卡上的银行直连收入、理财与余额未计入本次范围。"
+        )
+    else:
+        data_scope_notice = ""
+
     summary = {
         "meta": {
             "period_label": meta_cfg.get("period_label", f"{start_date}至{end_date}"),
@@ -1679,6 +1765,9 @@ def run_build(raw_dir, config_path, out_dir, allow_unreconciled=False):
             "subtitle": meta_cfg.get("subtitle", "多账户穿透审计 · 收支结构复盘 · 预算规划"),
             "life_stage": life_stage,
             "age": meta_cfg.get("age"),
+            "data_scope": data_scope,
+            "unprovided_cards": unprovided_cards,
+            "data_scope_notice": data_scope_notice,
             "account_count": len(account_summaries),
             "raw_total_rows": raw_total_rows,
             "master_rows": int(len(df)),

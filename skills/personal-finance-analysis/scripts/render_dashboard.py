@@ -197,6 +197,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     .btn-secondary:hover { opacity: 0.85; }
 
     .tag-chip { display: inline-block; padding: 1px 6px; border-radius: 4px; background: var(--pf-secondary); color: var(--pf-muted); font-size: 11px; margin-right: 6px; }
+    .notice-banner { padding: 11px 14px; border-radius: 10px; border: 1px solid var(--pf-warning); background: var(--pf-secondary); font-size: 12px; color: var(--pf-fg); line-height: 1.55; }
     .footer { text-align: center; font-size: 11px; color: var(--pf-muted); padding-top: 8px; border-top: 1px solid var(--pf-border); }
 
     @media (max-width: 960px) {
@@ -240,6 +241,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     <!-- TAB 1: OVERVIEW -->
     <section id="tab-overview" class="tab-panel">
+      <div id="scope-banner" class="notice-banner hidden"></div>
       <div class="grid-4" id="kpi-grid"></div>
       <div class="grid-2-1">
         <div class="card stack-md">
@@ -463,6 +465,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     // Tab 1: Overview
     function renderOverview() {
       const m = DATA.meta, r = DATA.reconciliation;
+      const sb = document.getElementById('scope-banner');
+      if (m.data_scope_notice) {
+        sb.textContent = m.data_scope_notice;
+        sb.classList.remove('hidden');
+      } else {
+        sb.classList.add('hidden');
+      }
       const srTone = r.savings_rate_pct >= 20 ? 'c-success' : (r.savings_rate_pct >= 0 ? 'c-warning' : 'c-error');
       const srLabel = r.savings_rate_pct >= 25 ? '储蓄优异' : (r.savings_rate_pct >= 10 ? '稳健平衡' : (r.savings_rate_pct >= 0 ? '紧平衡' : '收支赤字'));
       document.getElementById('kpi-grid').innerHTML = `

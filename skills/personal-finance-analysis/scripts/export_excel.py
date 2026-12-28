@@ -84,11 +84,17 @@ def export_excel(ledger_path, summary_path, out_path):
         ["核心收支", "个人真实净支出", rec["net_expense"], f"月均净支出 ¥{rec['monthly_avg_net_expense']:,.2f}（日均 ¥{rec['daily_avg_net_expense']:,.2f}，共 {meta['days_span']} 天）"],
         ["核心收支", "纯收支经营性结余", rec["operating_surplus"], f"纯收支储蓄率 {rec['savings_rate_pct']:.1f}%"],
         ["资金变动", "线下ATM现金净存入", rec["offline_cash_net"], "ATM自助存取现净额（已剥离明确代存过账）"],
-        ["资金变动", "财富净积累(含线下存现)", rec["total_wealth_accumulation"], f"等于 理财净投入({rec['net_investment_outflow']:,.2f}) + 流动现金净变动({rec['liquid_cash_delta']:+.2f})"],
+    ]
+    if abs(rec.get("external_transfer_net", 0.0)) > 0.01:
+        overview_rows.append(["资金变动", "未导入本人账户单边划转", rec["external_transfer_net"], "与未导入流水的本人其他银行卡之间的资金划转净额"])
+    overview_rows.extend([
+        ["资金变动", "财富净积累(含线下存现)", rec["total_wealth_accumulation"], f"等于 理财净投入({rec['net_investment_outflow']:,.2f}) + 流动现金净变动({rec['liquid_cash_delta']:+.2f})" + (f" - 外部本人卡划转({rec['external_transfer_net']:+.2f})" if abs(rec.get("external_transfer_net", 0.0)) > 0.01 else "")],
         ["资产配置", "投资理财净投入(资金转出)", rec["net_investment_outflow"], f"涵盖 {len(summary['investments'])} 个投资渠道的申购/赎回/银证净流量"],
         ["资产配置", "多账户流动现金净变动", rec["liquid_cash_delta"], acc_delta_str],
         ["对账校验", "勾稽差额(总账合计 - 账户余额变动)", rec["discrepancy"], "精确到分零误差校验通过" if abs(rec["discrepancy"]) < 0.01 else "存在差额需核查"],
-    ]
+    ])
+    if meta.get("data_scope_notice"):
+        overview_rows.append(["口径说明", f"数据覆盖范围 ({meta.get('data_scope', '')})", 0.00, meta["data_scope_notice"]])
     for a in rec["accounts"]:
         if a.get("close") is not None:
             overview_rows.append([
